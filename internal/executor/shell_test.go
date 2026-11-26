@@ -172,6 +172,47 @@ func TestShellEvaluateStopsACommandThatNeverFinishes(t *testing.T) {
 	}
 }
 
+// evaluateWithin fails the test if Evaluate does not return within limit, which
+// is how a grader that waits on a straggler's output pipe shows up.
+func evaluateWithin(t *testing.T, limit time.Duration, executor ShellExecutor, command string) Result {
+	t.Helper()
+	type outcome struct {
+		result Result
+		err    error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		result, err := executor.Evaluate(context.Background(), countingExercise(), command)
+		done <- outcome{result, err}
+	}()
+	select {
+	case got := <-done:
+		if got.err != nil {
+			t.Fatal(got.err)
+		}
+		return got.result
+	case <-time.After(limit):
+		t.Fatalf("Evaluate(%q) did not return within %s", command, limit)
+		return Result{}
+	}
+}
+
+func TestShellEvaluateStopsATimedOutCommandAndItsPausedChild(t *testing.T) {
+	executor := ShellExecutor{timeout: 200 * time.Millisecond}
+
+	result := evaluateWithin(t, 5*time.Second, executor, "sleep 60 & kill -STOP $!; sleep 60")
+	if result.Status != CommandError {
+		t.Fatalf("Evaluate() = %q, want %q", result.Status, CommandError)
+	}
+}
+
+func TestShellEvaluateDoesNotWaitForABackgroundJobHoldingOutput(t *testing.T) {
+	result := evaluateWithin(t, 5*time.Second, NewShellExecutor(), "sleep 8 & wc -l < notes.txt")
+	if result.Status != Success {
+		t.Fatalf("Evaluate() = %q, want %q\n%s", result.Status, Success, result.Output)
+	}
+}
+
 func TestShellPreviewDescribesTheSeededDirectory(t *testing.T) {
 	ex := exercise.Exercise{
 		ID:       "sh-004",

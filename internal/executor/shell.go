@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -21,6 +22,12 @@ import (
 // shellTimeout bounds every script an exercise runs. A command that waits for
 // input it will never get, or loops forever, must not hang the session.
 const shellTimeout = 15 * time.Second
+
+// outputGrace is how long a script's output is still collected after the
+// script itself has exited or been stopped. A job the script left in the
+// background inherits its output, and the grader must not wait on it: an
+// exercise about background jobs is graded once its command line has finished.
+const outputGrace = 500 * time.Millisecond
 
 type ShellExecutor struct {
 	// timeout bounds each script; zero means shellTimeout.
@@ -182,7 +189,7 @@ func (b *sandbox) runSetup(ctx context.Context, ex exercise.Exercise) error {
 	if strings.TrimSpace(ex.Setup) == "" {
 		return nil
 	}
-	run, err := b.run(ctx, abortOnError(ex.Setup), nil)
+	run, err := b.run(ctx, abortOnError(ex.Setup), nil, sharedGroup)
 	if err != nil {
 		return err
 	}
@@ -200,7 +207,7 @@ func (b *sandbox) runSetup(ctx context.Context, ex exercise.Exercise) error {
 // mangle a here-document. The stripped text is carried alongside for reporting
 // and for the check script, which must see the command, not the instructions.
 func (b *sandbox) runCommand(ctx context.Context, submission, command string) (runResult, error) {
-	run, err := b.run(ctx, submission, nil)
+	run, err := b.run(ctx, submission, nil, ownGroup)
 	run.script = command
 	return run, err
 }
@@ -223,7 +230,7 @@ func (b *sandbox) runCheck(ctx context.Context, ex exercise.Exercise, run runRes
 		env = append(env, "CMM_"+strings.ToUpper(name)+"="+path)
 	}
 	sort.Strings(env)
-	return b.run(ctx, abortOnError(ex.Check), env)
+	return b.run(ctx, abortOnError(ex.Check), env, ownGroup)
 }
 
 // abortOnError makes an exercise's own script stop at its first failing line,
@@ -241,7 +248,22 @@ type runResult struct {
 	timedOut bool
 }
 
-func (b *sandbox) run(ctx context.Context, script string, extraEnv []string) (runResult, error) {
+// processGroup says whether a script leads a process group of its own.
+type processGroup bool
+
+const (
+	// ownGroup lets a timeout end everything the script started, a paused
+	// child included, instead of only the shell. The user's command and the
+	// check run this way.
+	ownGroup processGroup = true
+	// sharedGroup keeps the script in the grader's group. Setup runs this way
+	// because it may leave a paused process behind on purpose: in a group of
+	// its own, that group would be orphaned when setup exits, and the kernel
+	// hangs up the paused members of an orphaned group.
+	sharedGroup processGroup = false
+)
+
+func (b *sandbox) run(ctx context.Context, script string, extraEnv []string, group processGroup) (runResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, b.timeout)
 	defer cancel()
 
@@ -252,6 +274,11 @@ func (b *sandbox) run(ctx context.Context, script string, extraEnv []string) (ru
 	// same on every machine the deck runs on.
 	cmd.Env = append(os.Environ(), "HOME="+b.work, "PWD="+b.work, "LC_ALL=C")
 	cmd.Env = append(cmd.Env, extraEnv...)
+	if group == ownGroup {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	}
+	cmd.WaitDelay = outputGrace
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -265,7 +292,7 @@ func (b *sandbox) run(ctx context.Context, script string, extraEnv []string) (ru
 	}
 	var exitErr *exec.ExitError
 	switch {
-	case err == nil:
+	case err == nil, errors.Is(err, exec.ErrWaitDelay):
 	case errors.As(err, &exitErr):
 		result.exitCode = exitErr.ExitCode()
 	default:
