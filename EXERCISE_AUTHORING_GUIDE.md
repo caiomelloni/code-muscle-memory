@@ -172,6 +172,20 @@ Run wc -l < access.log
 - The user cannot look around before answering, so the directory they get is shown to them
   automatically. Do not re-list it in the description; describe only what matters about it.
 
+### Stub Tools
+
+Some tools cannot really run in the sandbox: `docker` needs a daemon, others need the network
+or take longer than fifteen seconds. For those, `setup` writes an executable stub into
+`$CMM_BIN`, a directory outside the working directory that comes first on the `PATH` of
+`setup`, the command and `check`. The user types the tool's plain name and reaches the stub.
+
+- Make the stub record its arguments, one invocation per file under `$CMM_BIN`, NUL-separated
+  so an argument with spaces survives, and have the check grade what was recorded.
+- The check then reads the arguments, so it has to accept every spelling the real tool
+  accepts: long and short flags, `--flag=value` and `-fvalue`, equivalent subcommands, and
+  flags placed before or after positional arguments.
+- Stubs are not shown to the user. The directory preview lists only the working directory.
+
 ### Required Commands
 
 `required_commands` makes a card fail with WRONG TOOL when the answer gets the right result

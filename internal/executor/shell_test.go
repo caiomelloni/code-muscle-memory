@@ -315,3 +315,43 @@ func TestStripCommentLines(t *testing.T) {
 		})
 	}
 }
+
+// A tool that cannot run in a sandbox is replaced by a stub the setup puts in
+// CMM_BIN: the user's command reaches the stub by its plain name, and the check
+// grades what the stub recorded, all without the stub showing up in the
+// directory the user is shown.
+func TestShellEvaluateRunsAStubToolFromSetup(t *testing.T) {
+	ex := exercise.Exercise{
+		ID:       "sh-001",
+		Language: exercise.LanguageShell,
+		Setup: "printf '#!/bin/sh\\nprintf \"%%s\\\\n\" \"$@\" > \"$CMM_BIN/fakectl.args\"\\n' > \"$CMM_BIN/fakectl\"\n" +
+			"chmod +x \"$CMM_BIN/fakectl\"\n",
+		Check:    "[ \"$(cat \"$CMM_BIN/fakectl.args\" 2>/dev/null)\" = start ] || { echo 'expected fakectl start'; exit 1; }\n",
+		Solution: "fakectl start\n",
+	}
+	exec := NewShellExecutor()
+
+	result, err := exec.Evaluate(context.Background(), ex, "fakectl start")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != Success {
+		t.Fatalf("Evaluate() = %q, want %q\n%s", result.Status, Success, result.Output)
+	}
+
+	result, err = exec.Evaluate(context.Background(), ex, "fakectl stop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != CheckFailure {
+		t.Fatalf("Evaluate() = %q, want %q\n%s", result.Status, CheckFailure, result.Output)
+	}
+
+	preview, err := exec.Preview(context.Background(), ex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(preview, "fakectl") {
+		t.Errorf("preview shows the stub:\n%s", preview)
+	}
+}

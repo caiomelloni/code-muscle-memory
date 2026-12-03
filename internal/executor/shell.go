@@ -161,10 +161,14 @@ func (s ShellExecutor) VerifyAuthoring(ctx context.Context, ex exercise.Exercise
 // sandbox is the directory tree an exercise runs in: work is the seeded
 // directory the scripts see as their working directory, and io holds the
 // captured output, kept outside work so that listing or globbing the working
-// directory does not turn up the grader's own files.
+// directory does not turn up the grader's own files. bin comes first on every
+// script's PATH and is reachable as CMM_BIN, so a setup can stand in a stub
+// for a tool that cannot really run in a sandbox (one that needs a daemon or
+// the network) and the check can read what the stub recorded.
 type sandbox struct {
 	work    string
 	io      string
+	bin     string
 	timeout time.Duration
 }
 
@@ -175,8 +179,8 @@ func (s ShellExecutor) newSandbox() (*sandbox, func(), error) {
 	}
 	cleanup := func() { _ = os.RemoveAll(root) }
 
-	box := &sandbox{work: filepath.Join(root, "work"), io: filepath.Join(root, "io"), timeout: s.limit()}
-	for _, dir := range []string{box.work, box.io} {
+	box := &sandbox{work: filepath.Join(root, "work"), io: filepath.Join(root, "io"), bin: filepath.Join(root, "bin"), timeout: s.limit()}
+	for _, dir := range []string{box.work, box.io, box.bin} {
 		if err := os.Mkdir(dir, 0o755); err != nil {
 			cleanup()
 			return nil, nil, err
@@ -272,7 +276,8 @@ func (b *sandbox) run(ctx context.Context, script string, extraEnv []string, gro
 	// HOME points into the sandbox so an exercise about "~" cannot reach the
 	// real home directory, and LC_ALL fixes collation so sorted output is the
 	// same on every machine the deck runs on.
-	cmd.Env = append(os.Environ(), "HOME="+b.work, "PWD="+b.work, "LC_ALL=C")
+	cmd.Env = append(os.Environ(), "HOME="+b.work, "PWD="+b.work, "LC_ALL=C",
+		"CMM_BIN="+b.bin, "PATH="+b.bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	cmd.Env = append(cmd.Env, extraEnv...)
 	if group == ownGroup {
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
