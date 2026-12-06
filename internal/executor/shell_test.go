@@ -172,6 +172,47 @@ func TestShellEvaluateStopsACommandThatNeverFinishes(t *testing.T) {
 	}
 }
 
+// evaluateWithin fails the test if Evaluate does not return within limit, which
+// is how a grader that waits on a straggler's output pipe shows up.
+func evaluateWithin(t *testing.T, limit time.Duration, executor ShellExecutor, command string) Result {
+	t.Helper()
+	type outcome struct {
+		result Result
+		err    error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		result, err := executor.Evaluate(context.Background(), countingExercise(), command)
+		done <- outcome{result, err}
+	}()
+	select {
+	case got := <-done:
+		if got.err != nil {
+			t.Fatal(got.err)
+		}
+		return got.result
+	case <-time.After(limit):
+		t.Fatalf("Evaluate(%q) did not return within %s", command, limit)
+		return Result{}
+	}
+}
+
+func TestShellEvaluateStopsATimedOutCommandAndItsPausedChild(t *testing.T) {
+	executor := ShellExecutor{timeout: 200 * time.Millisecond}
+
+	result := evaluateWithin(t, 5*time.Second, executor, "sleep 60 & kill -STOP $!; sleep 60")
+	if result.Status != CommandError {
+		t.Fatalf("Evaluate() = %q, want %q", result.Status, CommandError)
+	}
+}
+
+func TestShellEvaluateDoesNotWaitForABackgroundJobHoldingOutput(t *testing.T) {
+	result := evaluateWithin(t, 5*time.Second, NewShellExecutor(), "sleep 8 & wc -l < notes.txt")
+	if result.Status != Success {
+		t.Fatalf("Evaluate() = %q, want %q\n%s", result.Status, Success, result.Output)
+	}
+}
+
 func TestShellPreviewDescribesTheSeededDirectory(t *testing.T) {
 	ex := exercise.Exercise{
 		ID:       "sh-004",
@@ -272,5 +313,45 @@ func TestStripCommentLines(t *testing.T) {
 				t.Fatalf("stripCommentLines() = %q, want %q", got, c.want)
 			}
 		})
+	}
+}
+
+// A tool that cannot run in a sandbox is replaced by a stub the setup puts in
+// CMM_BIN: the user's command reaches the stub by its plain name, and the check
+// grades what the stub recorded, all without the stub showing up in the
+// directory the user is shown.
+func TestShellEvaluateRunsAStubToolFromSetup(t *testing.T) {
+	ex := exercise.Exercise{
+		ID:       "sh-001",
+		Language: exercise.LanguageShell,
+		Setup: "printf '#!/bin/sh\\nprintf \"%%s\\\\n\" \"$@\" > \"$CMM_BIN/fakectl.args\"\\n' > \"$CMM_BIN/fakectl\"\n" +
+			"chmod +x \"$CMM_BIN/fakectl\"\n",
+		Check:    "[ \"$(cat \"$CMM_BIN/fakectl.args\" 2>/dev/null)\" = start ] || { echo 'expected fakectl start'; exit 1; }\n",
+		Solution: "fakectl start\n",
+	}
+	exec := NewShellExecutor()
+
+	result, err := exec.Evaluate(context.Background(), ex, "fakectl start")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != Success {
+		t.Fatalf("Evaluate() = %q, want %q\n%s", result.Status, Success, result.Output)
+	}
+
+	result, err = exec.Evaluate(context.Background(), ex, "fakectl stop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != CheckFailure {
+		t.Fatalf("Evaluate() = %q, want %q\n%s", result.Status, CheckFailure, result.Output)
+	}
+
+	preview, err := exec.Preview(context.Background(), ex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(preview, "fakectl") {
+		t.Errorf("preview shows the stub:\n%s", preview)
 	}
 }
